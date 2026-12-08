@@ -56,6 +56,16 @@ _APP_MANAGED_COMMANDS = frozenset(
 # them, so it cannot write them either.
 _UNSAFE_NODES = frozenset({"ConnectionConfig", "CxpLinkConfiguration"})
 
+
+def recording_nbytes(n_frames: int, shape: tuple[int, int], dtype) -> int:
+    """RAM of a recording of n_frames frames of this (height, width) and dtype."""
+    return n_frames * shape[0] * shape[1] * np.dtype(dtype).itemsize
+
+
+def format_seconds_left(frames_left: int, fps: float) -> str:
+    """Progress bar text during a recording: the time the remaining frames take."""
+    return f"{max(frames_left, 0) / fps:.1f} s left" if fps > 0 else "? s left"
+
 # After an AOI change has finished, further AOI changes are ignored for this
 # long. Each one closes and re-opens the camera on the frame grabber; several
 # within seconds preceded the fatal PCIe machine checks on the CoaXPress rig.
@@ -573,6 +583,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # the event loop for its preview, so everything that could re-enter the
         # camera (or close the window) has to check this.
         self.is_recording: bool = False
+        # Recording size label: a recent frame (shape, dtype, gzip ratio), its
+        # gzip ratio, and whether the label shows the held recording or the
+        # planned one.
+        self._size_frame: np.ndarray | None = None
+        self._gzip_ratio: float | None = None
+        self._size_shows_recording: bool = False
         # Quirks of the connected camera family (node names); replaced with
         # the detected profile in setup_settings() once a Harvester camera
         # connects. The settings window reads it from here as well.
@@ -631,6 +647,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui.pb_acquire.setDisabled(True)
         self.ui.pb_save.clicked.connect(self.save)
         self.ui.sb_frames.editingFinished.connect(self.on_frames_changed)
+        # The disk estimate compresses a frame: every few seconds, never per frame.
+        self._size_timer = QtCore.QTimer(self)
+        self._size_timer.setInterval(5000)
+        self._size_timer.timeout.connect(self._refresh_disk_estimate)
+        self._size_timer.start()
         self.on_frames_changed()  # run once to setup the seconds display:
         self.ui.sb_seconds.editingFinished.connect(self.on_seconds_changed)
         self.ui.actionOpen.triggered.connect(self.open_file)
@@ -1076,6 +1097,13 @@ class MainWindow(QtWidgets.QMainWindow):
         # always shown them transposed on screen. Transpose at display time only,
         # so the on-screen picture is unchanged while the hot path stays fast.
         disp = frame.T if frame.ndim == 2 else frame.swapaxes(1, 2)
+        # For the size label. A recording's frame is copied: a view would keep
+        # the whole recording resident after it is released. Not while
+        # recording: those frames are views into the recording being filled.
+        if frame.ndim == 3:
+            self._size_frame = frame[-1].copy()
+        elif not self.is_recording:
+            self._size_frame = frame
         if self.ui.cb_autolevel.isChecked():
             levels = (disp.T[1::4, ::4].min(), disp.T[1::4, ::4].max())
         else:
@@ -1153,6 +1181,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui.pb_save.setEnabled(self.recording.size > 0)
         if self.recording.size > 0:
             self.update_image(self.recording)
+        self._size_shows_recording = self.recording.size > 0
+        self._refresh_disk_estimate()
 
     @contextlib.contextmanager
     def _recording_mode(self):
@@ -1237,6 +1267,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Mutable holder for the throttle timestamp, so the first frame is
         # always shown immediately (nonlocal: closure writes through it).
         preview_state = [0.0]
+        # Countdown: [first frame time, last text update, frames seen]. Until a
+        # rate is measured the configured fps stands in.
+        countdown = [0.0, 0.0, 0]
+        if progressbar is not None:
+            progressbar.setFormat(format_seconds_left(n_frames, self.ui.sb_fps.value()))
 
         def preview(frame: np.ndarray) -> None:
             """Show the frame being recorded and let the UI repaint.
@@ -1251,6 +1286,13 @@ class MainWindow(QtWidgets.QMainWindow):
             if preview_state[0] == 0.0 or now - preview_state[0] >= 0.033:
                 preview_state[0] = now
                 self.update_image(frame)
+            countdown[2] += 1
+            if countdown[2] == 1:
+                countdown[0] = countdown[1] = now
+            elif progressbar is not None and now - countdown[1] >= 0.25:
+                countdown[1] = now
+                rate = (countdown[2] - 1) / (now - countdown[0])
+                progressbar.setFormat(format_seconds_left(n_frames - countdown[2], rate))
             QtWidgets.QApplication.processEvents()
 
         started = datetime.datetime.now()
@@ -1270,6 +1312,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 raise
             self._store_recording(e.frames, started)
             raise
+        finally:
+            if progressbar is not None:
+                progressbar.setFormat("%p%")  # as importexport does after Saving/Loading
         self._store_recording(imgs, started)
 
     def _store_recording(self, frames: np.ndarray, started: datetime.datetime) -> None:
@@ -1377,12 +1422,44 @@ class MainWindow(QtWidgets.QMainWindow):
         n_frames = self.ui.sb_frames.value()
         fps = self.ui.sb_fps.value()
         self.ui.sb_seconds.setValue(n_frames / fps)
+        self._show_planned_size()
 
     def on_seconds_changed(self) -> None:
         """Update the number of frames based on the seconds."""
         seconds = self.ui.sb_seconds.value()
         fps = self.ui.sb_fps.value()
         self.ui.sb_frames.setValue(int(seconds * fps))
+        self._show_planned_size()
+
+    def _show_planned_size(self) -> None:
+        self._size_shows_recording = False
+        self._update_size_label()
+
+    def _refresh_disk_estimate(self) -> None:
+        """Re-measure the gzip ratio on a recent frame and refresh the size label."""
+        if self.is_recording:
+            return
+        if self._size_frame is not None:
+            self._gzip_ratio = importexport.gzip_ratio(self._size_frame)
+        self._update_size_label()
+
+    def _update_size_label(self) -> None:
+        """RAM of the held recording, or of the planned one, plus its h5 size estimate."""
+        if self._size_shows_recording and self.recording.size > 0:
+            prefix, nbytes = "Recorded: ", self.recording.nbytes
+        else:
+            frame = self._size_frame
+            # Before any frame: the default Mono8 1920x1080 (also the random source).
+            shape, dtype = (frame.shape, frame.dtype) if frame is not None else ((1080, 1920), np.uint8)
+            prefix = ""
+            nbytes = recording_nbytes(self.ui.sb_frames.value(), shape, dtype)
+        disk = (
+            "?" if self._gzip_ratio is None
+            else f"≈ {importexport.format_bytes(nbytes * self._gzip_ratio)} (est.)"
+        )
+        self.ui.lbl_rec_size.setText(
+            f"{prefix}RAM {importexport.format_bytes(nbytes)} · disk {disk}"
+        )
 
     def on_source_connected(self) -> None:
         """Update the source based on the combobox."""
@@ -1911,6 +1988,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_image(self.recording)
         self.filename = filename
         self.ui.pb_save.setDisabled(False)
+        self._size_shows_recording = True
+        self._refresh_disk_estimate()
 
     def find_cti_dialog(self) -> None:
         """Open a dialog to find the GenTL Producer file."""

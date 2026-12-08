@@ -598,6 +598,16 @@
          </layout>
         </item>
         <item>
+         <widget class="QLabel" name="lbl_rec_size">
+          <property name="toolTip">
+           <string>Size of the planned recording in memory (frames x height x width x bytes per pixel) and an estimate of the h5 file size (gzip ratio of a recent frame). Binary units: 1 GiB = 1024³ bytes.</string>
+          </property>
+          <property name="text">
+           <string>RAM ?</string>
+          </property>
+         </widget>
+        </item>
+        <item>
          <widget class="QPushButton" name="pb_acquire">
           <property name="text">
            <string>Record</string>

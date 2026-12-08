@@ -6,14 +6,36 @@ from PyQt6.QtWidgets import QProgressBar
 import os
 import pathlib
 import re
+import zlib
 
 import cam
+
+H5_COMPLEVEL = 4  # gzip level of save_frames_to_h5; the size estimate uses it too
+
+
+def gzip_ratio(frame: np.ndarray, complevel: int = H5_COMPLEVEL) -> float:
+    """Compressed/raw size of *frame* under the h5 save's gzip (deflate) settings.
+
+    shortcut: compresses every 8th row (~10 ms instead of ~80 ms at 1920x1080),
+    so it misses vertical redundancy; compress the whole frame if the estimate
+    turns out too pessimistic for smooth images.
+    """
+    sample = np.ascontiguousarray(frame[::8])
+    return len(zlib.compress(sample, complevel)) / max(sample.nbytes, 1)
+
+
+def format_bytes(n: float) -> str:
+    """Human-readable size in binary units (1 GiB = 1024**3 bytes)."""
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 def save_frames_to_h5(
     frames: np.ndarray,
     filename: str,
-    complevel: int = 4,
+    complevel: int = H5_COMPLEVEL,
     metadata={},
     progressbar: QProgressBar | None = None,
 ) -> None:

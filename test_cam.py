@@ -2773,5 +2773,90 @@ class RoiToolTests(unittest.TestCase):
         self.assertIn("No 304 × 260 frame", window.statusBar().currentMessage())
 
 
+class RecordingSizeAndCountdownTests(unittest.TestCase):
+    """Size label (RAM + h5 estimate) and the seconds countdown while recording."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6 import QtWidgets
+
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def tearDown(self):
+        _reset_main_window(_shared_main_window())
+
+    def test_ram_bytes_follow_shape_and_dtype(self):
+        import ui
+
+        self.assertEqual(ui.recording_nbytes(1000, (1080, 1920), np.uint8), 2_073_600_000)
+        self.assertEqual(ui.recording_nbytes(1000, (1080, 1920), np.uint16), 4_147_200_000)
+        self.assertEqual(importexport.format_bytes(2_073_600_000), "1.9 GiB")
+        self.assertEqual(importexport.format_bytes(512), "512 B")
+
+    def test_disk_estimate_is_sane(self):
+        rng = np.random.default_rng(0)
+        noise = rng.integers(0, 256, (1080, 1920), dtype=np.uint8)
+        flat = np.full((1080, 1920), 37, np.uint8)
+        self.assertGreater(importexport.gzip_ratio(noise), 0.95)
+        self.assertLess(importexport.gzip_ratio(flat), 0.01)
+        # A realistic, partly compressible frame: higher level never compresses worse.
+        smooth = rng.normal(100, 4, (1080, 1920)).clip(0, 255).astype(np.uint8)
+        ratios = [importexport.gzip_ratio(smooth, level) for level in (0, 1, 4, 9)]
+        self.assertGreaterEqual(ratios[0], 1.0)
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        self.assertEqual(importexport.H5_COMPLEVEL, 4)
+
+    def test_countdown_formatting(self):
+        import ui
+
+        self.assertEqual(ui.format_seconds_left(1240, 100), "12.4 s left")
+        self.assertEqual(ui.format_seconds_left(0, 1000), "0.0 s left")
+        self.assertEqual(ui.format_seconds_left(-3, 1000), "0.0 s left")
+        self.assertEqual(ui.format_seconds_left(10, 0), "? s left")
+
+    def test_label_shows_planned_then_recorded_size(self):
+        window = _shared_main_window()
+        window._size_frame = None
+        window._gzip_ratio = None
+        window.ui.sb_frames.setValue(1000)
+        window.on_frames_changed()
+        self.assertEqual(window.ui.lbl_rec_size.text(), "RAM 1.9 GiB · disk ?")
+        window.update_image(np.full((100, 200), 5, np.uint8))  # live frame, smaller AOI
+        window._refresh_disk_estimate()
+        self.assertRegex(window.ui.lbl_rec_size.text(), r"^RAM 19\.1 MiB · disk ≈ .* \(est\.\)$")
+        window.recording = np.zeros((7, 100, 200), np.uint8)
+        window._size_shows_recording = True
+        window._update_size_label()
+        self.assertTrue(window.ui.lbl_rec_size.text().startswith("Recorded: RAM 136.7 KiB"))
+        window._size_frame = None
+
+    def test_countdown_runs_during_recording_and_format_is_restored(self):
+        window = _shared_main_window()
+        window.source = "random"
+        window.videothread = MagicMock()
+        bar = window.ui.progressBar
+        seen = []
+
+        def fake_record(n_frames, progress, preview):
+            frames = np.zeros((n_frames, 4, 4), np.uint8)
+            clock = iter(np.arange(n_frames) * 0.01)  # 100 fps
+            with patch("ui.time.monotonic", side_effect=lambda: next(clock)):
+                for i in range(n_frames):
+                    preview(frames[i])
+                    seen.append(progress.format())
+            return frames
+
+        with patch("ui.cam.record_random_frames", side_effect=fake_record):
+            window.acquire(100, bar)
+        self.assertTrue(seen[0].endswith(" s left"))
+        # 26 frames after 0.25 s at 100 fps: 74 left -> 0.7 s
+        self.assertIn("0.7 s left", seen)
+        self.assertEqual(bar.format(), "%p%")
+        with patch("ui.cam.record_random_frames", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                window.acquire(10, bar)
+        self.assertEqual(bar.format(), "%p%")
+
+
 if __name__ == "__main__":
     unittest.main()
